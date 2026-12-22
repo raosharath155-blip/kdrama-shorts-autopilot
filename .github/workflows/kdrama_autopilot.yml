@@ -1,0 +1,77 @@
+name: K-Drama Shorts Autopilot
+
+on:
+  schedule:
+    # Runs daily at 12:00 UTC (5:30 PM IST / 7:00 AM EST). Adjust as desired.
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      privacy_status:
+        description: "YouTube upload privacy status"
+        required: false
+        default: "private"
+        type: choice
+        options:
+          - private
+          - unlisted
+          - public
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kdrama-autopilot
+  cancel-in-progress: false
+
+jobs:
+  generate-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install FFmpeg and DejaVu fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+          ffmpeg -version | head -n 1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate 45s K-Drama Short
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          FAL_KEY: ${{ secrets.FAL_KEY }}
+        run: python make_kdrama.py
+
+      - name: Upload generated Short as GitHub Actions artifact
+        if: always() && hashFiles('output/final_short.mp4') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: kdrama-short-${{ github.run_number }}
+          path: |
+            output/final_short.mp4
+            output/metadata.json
+            output/subtitles.srt
+          retention-days: 14
+
+      - name: Upload Short to YouTube
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY_STATUS: ${{ inputs.privacy_status || 'private' }}
+        run: python post_short.py
