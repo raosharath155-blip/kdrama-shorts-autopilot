@@ -24,17 +24,32 @@ CLIENT_SECRETS_FILE = BASE_DIR / "client_secrets.json"
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 
 
+def resolve_client_secrets_file() -> Path | None:
+    if len(sys.argv) > 1:
+        candidate = Path(sys.argv[1]).expanduser().resolve()
+        return candidate if candidate.exists() else None
+    if CLIENT_SECRETS_FILE.exists():
+        return CLIENT_SECRETS_FILE
+    matches = sorted(BASE_DIR.glob("client_secret_*.json"))
+    if matches:
+        return matches[0]
+    return None
+
+
 def main() -> int:
-    if not CLIENT_SECRETS_FILE.exists():
+    secrets_path = resolve_client_secrets_file()
+    if secrets_path is None:
         print(
-            f"[ERROR] Could not find '{CLIENT_SECRETS_FILE}'.\n"
-            "Download your OAuth 2.0 Desktop client JSON from Google Cloud Console "
-            "and save it as 'client_secrets.json' in the same folder as this script.",
+            f"[ERROR] Could not find '{CLIENT_SECRETS_FILE}' or any 'client_secret_*.json' file.\n"
+            "Download your OAuth 2.0 Desktop client JSON from Google Cloud Console and either:\n"
+            "  - save it as 'client_secrets.json' in this folder, OR\n"
+            "  - pass its path: python get_youtube_token.py /path/to/client_secret_xxx.json",
             file=sys.stderr,
         )
         return 1
 
-    flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRETS_FILE), SCOPES)
+    print(f"Using OAuth client file: {secrets_path.name}")
+    flow = InstalledAppFlow.from_client_secrets_file(str(secrets_path), SCOPES)
     # access_type='offline' and prompt='consent' ensure Google always returns a refresh_token.
     creds = flow.run_local_server(
         port=0,
@@ -42,7 +57,7 @@ def main() -> int:
         prompt="consent",
     )
 
-    raw_cfg = json.loads(CLIENT_SECRETS_FILE.read_text(encoding="utf-8"))
+    raw_cfg = json.loads(secrets_path.read_text(encoding="utf-8"))
     client_info = raw_cfg.get("installed") or raw_cfg.get("web") or {}
 
     client_id = creds.client_id or client_info.get("client_id", "")

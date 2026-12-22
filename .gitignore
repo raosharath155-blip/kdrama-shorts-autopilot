@@ -1,4 +1,5 @@
 client_secrets.json
+client_secret_*.json
 token.json
 output/
 __pycache__/

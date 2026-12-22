@@ -26,7 +26,7 @@ concurrency:
 jobs:
   generate-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -52,6 +52,7 @@ jobs:
       - name: Generate 45s K-Drama Short
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Optional: when omitted, make_kdrama.py uses keyless Pollinations.ai + FFmpeg Ken Burns zoompan.
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           FAL_KEY: ${{ secrets.FAL_KEY }}

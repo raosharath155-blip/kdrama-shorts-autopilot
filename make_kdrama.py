@@ -331,11 +331,25 @@ def save_vertical_png(raw_bytes: bytes, dest: Path) -> None:
         img.save(dest, format="PNG", optimize=True)
 
 
+_LAST_POLLINATIONS_REQUEST_AT: float = 0.0
+POLLINATIONS_MIN_INTERVAL_SECONDS = float(os.getenv("POLLINATIONS_MIN_INTERVAL", "46"))
+
+
+def has_cloudflare_config() -> bool:
+    return bool(
+        os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        and os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    )
+
+
+def has_fal_config() -> bool:
+    return bool(os.getenv("FAL_KEY", "").strip())
+
+
 def generate_image_cloudflare(prompt: str, dest: Path) -> bool:
     account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
     api_token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
     if not account_id or not api_token:
-        log.warning("Cloudflare credentials missing; skipping Cloudflare Workers AI.")
         return False
 
     url = (
@@ -385,9 +399,23 @@ def generate_image_cloudflare(prompt: str, dest: Path) -> bool:
     return False
 
 
+def _pace_pollinations_request() -> None:
+    """Respect Pollinations.ai classic keyless rate limit (~1 image / 45s per IP)."""
+    global _LAST_POLLINATIONS_REQUEST_AT
+    if _LAST_POLLINATIONS_REQUEST_AT <= 0:
+        return
+    elapsed = time.time() - _LAST_POLLINATIONS_REQUEST_AT
+    remaining = POLLINATIONS_MIN_INTERVAL_SECONDS - elapsed
+    if remaining > 0:
+        log.info("Waiting %.0fs to respect Pollinations.ai keyless rate limit...", remaining)
+        time.sleep(remaining)
+
+
 def generate_image_pollinations(prompt: str, dest: Path, seed: int) -> None:
-    """Fallback free image generator via Pollinations.ai."""
-    encoded = quote(prompt[:900], safe="")
+    """Free image generator via Pollinations.ai (works completely keyless)."""
+    global _LAST_POLLINATIONS_REQUEST_AT
+    compact_prompt = " ".join(prompt.split())[:750]
+    encoded = quote(compact_prompt, safe="")
     pollinations_key = os.getenv("POLLINATIONS_API_KEY", "").strip()
 
     if pollinations_key:
@@ -404,35 +432,46 @@ def generate_image_pollinations(prompt: str, dest: Path, seed: int) -> None:
         headers = {"User-Agent": "kdrama-autopilot/1.0"}
 
     last_err: Optional[Exception] = None
-    for attempt in range(1, 4):
+    for attempt in range(1, 6):
         try:
+            if not pollinations_key:
+                _pace_pollinations_request()
+            _LAST_POLLINATIONS_REQUEST_AT = time.time()
             resp = requests.get(url, headers=headers, timeout=120)
             if resp.status_code == 429:
-                wait = 20 * attempt
-                log.warning("Pollinations rate-limited (429). Sleeping %ds...", wait)
+                retry_after = resp.headers.get("Retry-After", "").strip()
+                try:
+                    wait = max(15.0, min(90.0, float(retry_after)))
+                except ValueError:
+                    wait = min(65.0, 20.0 * attempt)
+                log.warning("Pollinations rate-limited (429, attempt %d/5). Sleeping %.0fs...", attempt, wait)
                 time.sleep(wait)
                 continue
             resp.raise_for_status()
-            if not resp.headers.get("Content-Type", "").startswith("image/") and len(resp.content) < 5000:
-                raise RuntimeError(f"Unexpected Pollinations response ({resp.headers.get('Content-Type')})")
+            ctype = resp.headers.get("Content-Type", "")
+            if not ctype.startswith("image/") and len(resp.content) < 5000:
+                raise RuntimeError(f"Unexpected Pollinations response ({ctype})")
             save_vertical_png(resp.content, dest)
             return
         except Exception as exc:
             last_err = exc
-            log.warning("Pollinations error (attempt %d): %s", attempt, exc)
-            time.sleep(5 * attempt)
+            log.warning("Pollinations error (attempt %d/5): %s", attempt, exc)
+            time.sleep(min(45, 8 * attempt))
 
-    raise RuntimeError(f"Pollinations fallback failed after retries: {last_err}")
+    raise RuntimeError(f"Pollinations image generation failed after retries: {last_err}")
 
 
 def generate_scene_image(scene: Scene, anchors: CharacterAnchors, dest: Path) -> str:
     full_prompt = build_anchored_prompt(anchors, scene)
-    log.info("Scene %d image -> generating via Cloudflare (%s)...", scene.scene_id, CLOUDFLARE_FLUX_MODEL)
-    if generate_image_cloudflare(full_prompt, dest):
-        log.info("Scene %d image saved via Cloudflare -> %s", scene.scene_id, dest.name)
-        return "cloudflare"
+    if has_cloudflare_config():
+        log.info("Scene %d image -> generating via Cloudflare (%s)...", scene.scene_id, CLOUDFLARE_FLUX_MODEL)
+        if generate_image_cloudflare(full_prompt, dest):
+            log.info("Scene %d image saved via Cloudflare -> %s", scene.scene_id, dest.name)
+            return "cloudflare"
+        log.info("Scene %d image -> Cloudflare failed; falling back to Pollinations.ai...", scene.scene_id)
+    else:
+        log.info("Scene %d image -> generating via free keyless Pollinations.ai...", scene.scene_id)
 
-    log.info("Scene %d image -> falling back to Pollinations.ai...", scene.scene_id)
     seed = int(time.time()) % 100000 + scene.scene_id * 97
     generate_image_pollinations(full_prompt, dest, seed=seed)
     log.info("Scene %d image saved via Pollinations -> %s", scene.scene_id, dest.name)
@@ -999,6 +1038,18 @@ def main() -> int:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
     start_time = time.time()
+    cf_enabled = has_cloudflare_config()
+    fal_enabled = has_fal_config()
+    log.info(
+        "Active providers | Script: Gemini (%s) | Images: %s | Motion: %s",
+        DEFAULT_GEMINI_MODEL,
+        f"Cloudflare ({CLOUDFLARE_FLUX_MODEL}) + Pollinations fallback"
+        if cf_enabled
+        else "Pollinations.ai (free keyless)",
+        f"fal.ai ({FAL_LTX_MODEL}) + FFmpeg zoompan"
+        if fal_enabled
+        else "FFmpeg Ken Burns zoompan (all scenes)",
+    )
 
     # 1. Generate K-drama script + consistent character visual anchors.
     script = generate_script()
@@ -1023,12 +1074,12 @@ def main() -> int:
         audio_duration, scene_cues = synthesize_scene_voice(scene, audio_path, srt_path)
         scene_duration = max(MIN_SCENE_DURATION_SECONDS, audio_duration + SCENE_TAIL_PAD_SECONDS)
 
-        # 3. Generate scene image (Cloudflare FLUX -> Pollinations fallback).
+        # 3. Generate scene image (Cloudflare FLUX when configured, otherwise keyless Pollinations).
         image_provider = generate_scene_image(scene, script.character_anchors, img_path)
 
-        # 4. Animate scene (fal.ai LTX for 2 climax scenes, Ken Burns for remaining 4).
+        # 4. Animate scene (fal.ai LTX for 2 climax scenes when FAL_KEY is set, otherwise Ken Burns).
         video_provider = "ffmpeg_zoompan"
-        if scene.animate_with_ai:
+        if scene.animate_with_ai and fal_enabled:
             log.info("Scene %d marked dramatic -> animating via fal.ai (%s)...", sid, FAL_LTX_MODEL)
             if animate_with_fal(img_path, scene.motion_prompt, raw_ai_video):
                 conform_video_to_duration(raw_ai_video, visual_clip, scene_duration)
