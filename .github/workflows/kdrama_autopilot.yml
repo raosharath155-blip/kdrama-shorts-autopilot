@@ -75,4 +75,9 @@ jobs:
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
           YOUTUBE_PRIVACY_STATUS: ${{ inputs.privacy_status || 'private' }}
-        run: python post_short.py
+        run: |
+          if [ -z "$YOUTUBE_REFRESH_TOKEN" ]; then
+            echo "::warning::YOUTUBE_REFRESH_TOKEN is not set yet. Skipping YouTube upload; download final_short.mp4 from the workflow Artifacts."
+            exit 0
+          fi
+          python post_short.py
